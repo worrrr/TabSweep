@@ -3,6 +3,7 @@ import type { FreeGroupResult } from './classifier'
 import { GROUP_DEFINITIONS, STORAGE_KEYS, DEFAULT_SETTINGS } from '../shared/constants'
 import { getMessage } from '../shared/i18n'
 import { AIClient } from '../shared/ai-client'
+import { saveClosedTabsSnapshot } from './undo'
 import type { GroupCategory, GroupedTabs, TabInfo, ExtensionSettings, ChromeTabGroupColor } from '../shared/types'
 
 // --- Cache state ---
@@ -141,17 +142,14 @@ export function cacheAddTab(tab: chrome.tabs.Tab): void {
 
   const cacheIsAIGrouped = cacheIsAIGroupedMap.get(windowId) ?? false
   if (cacheIsAIGrouped) {
-    // When AI-grouped, put new tabs in an "ungrouped" bucket instead of
-    // running rule engine which would create mismatched rule-engine groups.
-    const ungrouped = previewCache.find((g) => g.groupName === UNGROUPED_AI_GROUP_NAME)
+    // When AI-grouped, keep new tabs in the plain ungrouped bucket (no forced Chrome group)
+    const ungrouped = previewCache.find((g) => g.groupId === undefined && !g.groupName)
     if (ungrouped) {
       ungrouped.tabs.push(tabInfo)
     } else {
       previewCache.push({
         category: 'other' as GroupCategory,
         tabs: [tabInfo],
-        groupName: UNGROUPED_AI_GROUP_NAME,
-        groupColor: 'grey',
       })
     }
     return
@@ -236,70 +234,7 @@ function isRestrictedUrl(url: string | undefined): boolean {
   return RESTRICTED_URL_PREFIXES.some((p) => url.startsWith(p))
 }
 
-/**
- * When a tab finishes loading in an AI-grouped window and is not yet in any
- * Chrome group, automatically add it to the "New Tabs" Chrome group.
- */
-export async function autoGroupNewTab(tab: chrome.tabs.Tab): Promise<void> {
-  if (!tab.id || tab.pinned || isRestrictedUrl(tab.url)) return
-  const windowId = tab.windowId
-  if (!(cacheIsAIGroupedMap.get(windowId) ?? false)) return
-  if (tab.groupId !== undefined && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) return
-
-  const hideTitles = titlesHiddenMap.get(windowId) ?? false
-
-  // Find existing "New Tabs" Chrome group in this window
-  const existingGroups = await chrome.tabGroups.query({ windowId })
-  const newTabsGroup = existingGroups.find(
-    (g) => g.title === UNGROUPED_AI_GROUP_NAME || groupTitleMap.get(g.id) === UNGROUPED_AI_GROUP_NAME,
-  )
-
-  if (newTabsGroup) {
-    await retryTabOperation(() =>
-      chrome.tabs.group({ tabIds: [tab.id!], groupId: newTabsGroup.id }),
-    )
-  } else {
-    const groupId = await retryTabOperation(() =>
-      chrome.tabs.group({
-        tabIds: [tab.id!],
-        createProperties: { windowId },
-      }),
-    )
-    groupTitleMap.set(groupId, UNGROUPED_AI_GROUP_NAME)
-    updatingGroups.add(groupId)
-    try {
-      await retryTabOperation(() =>
-        chrome.tabGroups.update(groupId, {
-          title: hideTitles ? '' : UNGROUPED_AI_GROUP_NAME,
-          color: 'grey',
-        }),
-      )
-    } finally {
-      updatingGroups.delete(groupId)
-    }
-  }
-
-  await updateNewTabsBadge(windowId)
-}
-
-/**
- * Update the extension badge to show how many tabs are in the "New Tabs" group.
- */
-export async function updateNewTabsBadge(windowId: number): Promise<void> {
-  const tabs = await chrome.tabs.query({ windowId })
-  const groups = await chrome.tabGroups.query({ windowId })
-  const newTabsGroup = groups.find(
-    (g) => g.title === UNGROUPED_AI_GROUP_NAME || groupTitleMap.get(g.id) === UNGROUPED_AI_GROUP_NAME,
-  )
-
-  let count = 0
-  if (newTabsGroup) {
-    count = tabs.filter((t) => t.groupId === newTabsGroup.id).length
-  }
-
-  await chrome.action.setBadgeText({ text: count > 0 ? String(count) : '' })
-  await chrome.action.setBadgeBackgroundColor({ color: '#6B7280' })
-}
+  // Rebuild preview cache cleanly from Chrome tab groups
 
 async function rebuildCache(windowId: number): Promise<void> {
   const previewCache = previewCacheMap.get(windowId)
@@ -387,6 +322,7 @@ async function buildGroupsFromChrome(tabs: chrome.tabs.Tab[]): Promise<GroupedTa
     result.push({
       category: 'other' as GroupCategory,
       tabs: tabInfos,
+      groupId: gid,
       groupName: chromeGroup.title || groupTitleMap.get(gid) || undefined,
       groupColor: (chromeGroup.color as ChromeTabGroupColor) || 'grey',
     })
@@ -498,7 +434,6 @@ export async function groupAllTabs(windowId: number): Promise<void> {
       }
       previewCacheMap.set(windowId, sortGroups(freeGroupsToGroupedTabs(groups, tabs)))
       cacheIsAIGroupedMap.set(windowId, true)
-      await updateNewTabsBadge(windowId)
       return
     } catch (err) {
       console.warn('[TabSweep] AI fast grouping failed, falling back to rules:', err)
@@ -533,11 +468,10 @@ export async function groupAllTabs(windowId: number): Promise<void> {
   }
   previewCacheMap.set(windowId, sortGroups(ruleGroupsToGroupedTabs(groups, tabs)))
   cacheIsAIGroupedMap.set(windowId, false)
-  await updateNewTabsBadge(windowId)
 }
 
 /**
- * Classify new tabs (from the "New Tabs" group) into existing AI groups.
+ * Classify ungrouped new tabs (plus any legacy "New Tabs" group tabs) into existing AI groups.
  * Uses AI to decide which group each tab belongs to, then moves them.
  */
 export async function classifyNewTabs(windowId: number): Promise<void> {
@@ -549,33 +483,68 @@ export async function classifyNewTabs(windowId: number): Promise<void> {
   const allTabs = await chrome.tabs.query({ windowId })
   const allGroups = await chrome.tabGroups.query({ windowId })
 
-  // Find the "New Tabs" group
-  const newTabsGroup = allGroups.find(
+  // Support both native ungrouped tabs and any legacy "New Tabs" Chrome group
+  const legacyNewTabsGroup = allGroups.find(
     (g) => g.title === UNGROUPED_AI_GROUP_NAME || groupTitleMap.get(g.id) === UNGROUPED_AI_GROUP_NAME,
   )
-  if (!newTabsGroup) return
 
-  const newTabs = allTabs.filter((t) => t.groupId === newTabsGroup.id && t.id !== undefined)
+  const newTabs = allTabs.filter((t) => {
+    if (t.id === undefined || t.pinned || isRestrictedUrl(t.url)) return false
+    const isUngrouped = t.groupId === undefined || t.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE
+    const isInLegacyGroup = legacyNewTabsGroup !== undefined && t.groupId === legacyNewTabsGroup.id
+    return isUngrouped || isInLegacyGroup
+  })
   if (newTabs.length === 0) return
 
-  // Build existing group name → groupId mapping (exclude "New Tabs")
+  // Build existing group name → groupId mapping (exclude legacy "New Tabs")
   const groupNameToId = new Map<string, number>()
   for (const g of allGroups) {
-    if (g.id === newTabsGroup.id) continue
+    if (legacyNewTabsGroup && g.id === legacyNewTabsGroup.id) continue
     const name = groupTitleMap.get(g.id) || g.title
     if (name) groupNameToId.set(name, g.id)
   }
 
   const existingGroupNames = [...groupNameToId.keys()]
-  if (existingGroupNames.length === 0) return
-
   const client = new AIClient(settings.ai)
+  const hideTitles = titlesHiddenMap.get(windowId) ?? false
+
+  // If no other groups exist yet, use fastGroupTabs directly on the new tabs
+  if (existingGroupNames.length === 0) {
+    const groups = await client.fastGroupTabs(
+      newTabs.map((t) => ({ id: t.id!, title: t.title || '', url: t.url || '' })),
+      settings.policies,
+    )
+    for (const group of groups) {
+      if (group.tabIds.length === 0) continue
+      const groupId = await retryTabOperation(() =>
+        chrome.tabs.group({
+          tabIds: group.tabIds as [number, ...number[]],
+          createProperties: { windowId },
+        }),
+      )
+      groupTitleMap.set(groupId, group.name)
+      updatingGroups.add(groupId)
+      try {
+        await retryTabOperation(() =>
+          chrome.tabGroups.update(groupId, {
+            title: hideTitles ? '' : group.name,
+            color: group.color,
+          }),
+        )
+      } finally {
+        updatingGroups.delete(groupId)
+      }
+    }
+    invalidatePreviewCache(windowId)
+    await getGroupsPreview(windowId)
+    return
+  }
+
   const classifications = await client.classifyNewTabsIntoGroups(
     newTabs.map((t) => ({ url: t.url || '', title: t.title || '' })),
     existingGroupNames,
+    settings.policies,
   )
-
-  const hideTitles = titlesHiddenMap.get(windowId) ?? false
 
   for (const item of classifications) {
     const tab = newTabs[item.index]
@@ -619,10 +588,9 @@ export async function classifyNewTabs(windowId: number): Promise<void> {
     }
   }
 
-  // Rebuild preview cache and clear badge
+  // Rebuild preview cache
   invalidatePreviewCache(windowId)
   await getGroupsPreview(windowId)
-  await updateNewTabsBadge(windowId)
 }
 
 /**
@@ -630,6 +598,20 @@ export async function classifyNewTabs(windowId: number): Promise<void> {
  */
 export async function closeGroupTabs(tabIds: number[]): Promise<void> {
   if (tabIds.length === 0) return
+  const tabsToClose = (
+    await Promise.all(
+      tabIds.map(async (id) => {
+        try {
+          return await chrome.tabs.get(id)
+        } catch {
+          return null
+        }
+      }),
+    )
+  ).filter((t): t is chrome.tabs.Tab => !!t)
+  if (tabsToClose.length > 0) {
+    await saveClosedTabsSnapshot(tabsToClose)
+  }
   await chrome.tabs.remove(tabIds)
   for (const id of tabIds) {
     cacheRemoveTab(id)
@@ -668,6 +650,81 @@ export async function expandAllGroups(windowId: number): Promise<void> {
 
 export async function collapseAllGroups(windowId: number): Promise<void> {
   await setAllGroupsCollapsed(windowId, true)
+}
+
+/**
+ * Focus a single tab group in the browser tab bar: expand the target group
+ * and collapse all other groups in the same window.
+ */
+export async function focusTabGroup(tabIds: number[], groupId?: number): Promise<void> {
+  let targetGroupId = groupId
+  let windowId: number | undefined
+
+  if (targetGroupId === undefined || targetGroupId === chrome.tabGroups.TAB_GROUP_ID_NONE) {
+    for (const id of tabIds) {
+      try {
+        const tab = await chrome.tabs.get(id)
+        if (tab.groupId !== undefined && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+          targetGroupId = tab.groupId
+          windowId = tab.windowId
+          break
+        }
+      } catch {
+        // tab may be closed
+      }
+    }
+  }
+
+  if (targetGroupId === undefined || targetGroupId === chrome.tabGroups.TAB_GROUP_ID_NONE) {
+    return
+  }
+
+  if (windowId === undefined) {
+    try {
+      const g = await chrome.tabGroups.get(targetGroupId)
+      windowId = g.windowId
+    } catch {
+      return
+    }
+  }
+
+  // Ensure an active tab belongs to the focused group so Chromium allows collapsing other groups
+  const tabs = await chrome.tabs.query({ windowId })
+  const activeTab = tabs.find((t) => t.active)
+  if (!activeTab || activeTab.groupId !== targetGroupId) {
+    const firstInGroup = tabs.find((t) => t.groupId === targetGroupId && t.id !== undefined)
+    if (firstInGroup?.id !== undefined) {
+      try {
+        await chrome.tabs.update(firstInGroup.id, { active: true })
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const allGroups = await chrome.tabGroups.query({ windowId })
+  for (const g of allGroups) {
+    const shouldCollapse = g.id !== targetGroupId
+    updatingGroups.add(g.id)
+    try {
+      await retryTabOperation(() =>
+        chrome.tabGroups.update(g.id, { collapsed: shouldCollapse }),
+      )
+    } catch (err) {
+      console.error(`[TabSweep] Failed to update collapse state for group ${g.id}:`, err)
+    } finally {
+      updatingGroups.delete(g.id)
+    }
+  }
+
+  // Move the focused group to the rightmost end of the tab bar (next to the '+' button)
+  try {
+    await retryTabOperation(() =>
+      chrome.tabGroups.move(targetGroupId!, { index: -1 }),
+    )
+  } catch (err) {
+    console.warn(`[TabSweep] Failed to move focused group ${targetGroupId} to rightmost:`, err)
+  }
 }
 
 export function areGroupTitlesHidden(windowId: number): boolean {
@@ -743,7 +800,6 @@ export async function ungroupAllTabs(windowId: number): Promise<void> {
       await retryTabOperation(() => chrome.tabs.ungroup(tab.id!))
     }
   }
-  await chrome.action.setBadgeText({ text: '' })
 }
 
 /**

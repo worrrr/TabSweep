@@ -162,15 +162,71 @@ export function getTabGroupsSystemPrompt(isZh = isZhLanguage()): string {
     : `You are a browser tab organization assistant. Group the browser tabs logically into topic categories based on user policies and the tab list. This operation is ONLY for classifying and grouping tabs; do NOT close any tabs. Submit the grouping plan using the submit_tab_groups tool.`
 }
 
+export function getClassifyNewTabsTool(isZh = isZhLanguage()) {
+  return {
+    type: 'function' as const,
+    function: {
+      name: 'submit_new_tab_classifications',
+      description: isZh
+        ? '提交新标签页的归组方案（归入已有分组或新建分组）'
+        : 'Submit classification plan for new tabs (assign to existing groups or create new ones)',
+      parameters: {
+        type: 'object',
+        properties: {
+          assignments: {
+            type: 'array',
+            description: isZh ? '每个新标签的归组结果列表' : 'List of group assignments for each new tab',
+            items: {
+              type: 'object',
+              properties: {
+                index: {
+                  type: 'integer',
+                  description: isZh ? '新标签序号（从 1 开始）' : 'New tab index (1-based)',
+                },
+                group: {
+                  type: 'string',
+                  description: isZh
+                    ? '目标已有分组的精确名称；若都不合适则填 "NEW"'
+                    : 'Exact name of an existing group, or "NEW" if none fit',
+                },
+                newGroupName: {
+                  type: 'string',
+                  description: isZh
+                    ? '当 group 为 "NEW" 时的新分组名称（2-4字简洁中文）'
+                    : 'Concise English name for the new group when group is "NEW"',
+                },
+                newGroupColor: {
+                  type: 'string',
+                  enum: ['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan'],
+                  description: isZh ? '新分组颜色' : 'Color for the new group',
+                },
+              },
+              required: ['index', 'group'],
+            },
+          },
+        },
+        required: ['assignments'],
+      },
+    },
+  } as const
+}
+
+export function getClassifyNewTabsSystemPrompt(isZh = isZhLanguage()): string {
+  return isZh
+    ? `你是浏览器标签页整理助手。根据用户的长期策略和现有分组名称，将新打开的标签页归入最合适的已有分组；如果都不合适，则新建一个简洁的分组。请调用 submit_new_tab_classifications 提交归组结果。`
+    : `You are a browser tab organization assistant. Based on user policies and existing group names, assign each new tab to the best-fitting existing group, or create a concise new group if none fit. Submit the result using submit_new_tab_classifications.`
+}
+
 const DEFAULT_MODELS: Record<AIConfig['provider'], string> = {
-  deepseek: 'deepseek-chat',
-  qwen: 'qwen-turbo',
-  kimi: 'moonshot-v1-8k',
-  zhipu: 'glm-4-flash',
-  minimax: 'abab6.5s-chat',
-  openai: 'gpt-4o-mini',
-  claude: 'claude-3-5-haiku-20241022',
-  gemini: 'gemini-2.0-flash',
+  deepseek: 'deepseek-flash',
+  qwen: 'qwen-flash',
+  kimi: 'kimi-k2.6',
+  zhipu: 'glm-4.5-flash',
+  minimax: 'MiniMax-M3.1-Flash',
+  openai: 'gpt-6-luna',
+  claude: 'claude-haiku-5-5',
+  gemini: 'gemini-3.8-flash',
+  opencode: 'deepseek-v4.1-flash-free',
   custom: 'qwen2.5:7b',
 }
 
@@ -395,6 +451,7 @@ ${list}
       body: JSON.stringify({
         model: this.config.model || this.defaultModel,
         max_tokens: 8192,
+        thinking: { type: 'disabled' },
         system: systemPrompt,
         messages: [{ role: 'user', content: userMessage }],
         tools: [
@@ -437,7 +494,6 @@ ${list}
     const toolName = tool.function?.name || 'tool'
     const baseUrl = (this.config.endpoint || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '')
     const model = this.config.model || this.defaultModel
-    const isThinkingModel = model.toLowerCase().includes('thinking')
     const response = await fetch(
       `${baseUrl}/v1beta/models/${model}:generateContent?key=${this.config.apiKey}`,
       {
@@ -466,7 +522,7 @@ ${list}
           generationConfig: {
             temperature: 0.1,
             maxOutputTokens: 8192,
-            ...(isThinkingModel && { thinkingConfig: { thinkingBudget: 0 } }),
+            ...this.getGeminiThinkingConfig(model),
           },
         }),
       },
@@ -707,6 +763,13 @@ You can also use real tabId:
     content: string
     toolCalls: { id: string; name: string; arguments: string }[]
   }> {
+    if (this.config.provider === 'claude') {
+      return this.chatClaudeWithTools(messages, tools)
+    }
+    if (this.config.provider === 'gemini') {
+      return this.chatGeminiWithTools(messages, tools)
+    }
+
     const openaiTools = tools.map((t) => {
       // Accept either OpenAI nested or flat { name, description, parameters }
       if (t && typeof t === 'object' && t.function && typeof t.function === 'object') {
@@ -747,6 +810,231 @@ You can also use real tabId:
       arguments: tc.function?.arguments || '{}',
     }))
     return { content: msg.content || '', toolCalls }
+  }
+
+  private async chatClaudeWithTools(
+    messages: Record<string, unknown>[],
+    tools: Record<string, unknown>[],
+  ): Promise<{
+    content: string
+    toolCalls: { id: string; name: string; arguments: string }[]
+  }> {
+    const baseUrl = (this.config.endpoint || 'https://api.anthropic.com').replace(/\/+$/, '')
+    const systemParts: string[] = []
+    const anthropicMessages: Record<string, unknown>[] = []
+
+    for (const m of messages) {
+      const role = String(m.role || '')
+      if (role === 'system') {
+        if (m.content) systemParts.push(String(m.content))
+        continue
+      }
+      if (role === 'tool') {
+        const block = {
+          type: 'tool_result',
+          tool_use_id: String(m.tool_call_id || ''),
+          content: String(m.content || ''),
+        }
+        const prev = anthropicMessages[anthropicMessages.length - 1]
+        if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
+          ;(prev.content as unknown[]).push(block)
+        } else {
+          anthropicMessages.push({ role: 'user', content: [block] })
+        }
+        continue
+      }
+      if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        const blocks: Record<string, unknown>[] = []
+        if (m.content) blocks.push({ type: 'text', text: String(m.content) })
+        for (const tc of m.tool_calls as { id?: string; function?: { name?: string; arguments?: string } }[]) {
+          let input: unknown = {}
+          try {
+            input = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {}
+          } catch {
+            input = {}
+          }
+          blocks.push({
+            type: 'tool_use',
+            id: tc.id || `tc_${blocks.length}`,
+            name: tc.function?.name || '',
+            input,
+          })
+        }
+        anthropicMessages.push({ role: 'assistant', content: blocks })
+        continue
+      }
+      anthropicMessages.push({
+        role: role === 'assistant' ? 'assistant' : 'user',
+        content: String(m.content || ''),
+      })
+    }
+
+    const anthropicTools = tools.map((t) => {
+      const fn = (t && typeof t === 'object' && t.function && typeof t.function === 'object'
+        ? t.function
+        : t) as { name?: string; description?: string; parameters?: unknown }
+      return {
+        name: fn.name || '',
+        description: fn.description || '',
+        input_schema: fn.parameters || { type: 'object', properties: {} },
+      }
+    })
+
+    const response = await fetch(`${baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': this.config.apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      body: JSON.stringify({
+        model: this.config.model || this.defaultModel,
+        max_tokens: 8192,
+        thinking: { type: 'disabled' },
+        ...(systemParts.length > 0 ? { system: systemParts.join('\n\n') } : {}),
+        messages: anthropicMessages,
+        tools: anthropicTools,
+      }),
+    })
+    if (!response.ok) {
+      const err = await response.text()
+      throw new Error(`API error ${response.status}: ${err}`)
+    }
+    const data = await response.json()
+    const blocks = Array.isArray(data.content) ? data.content : []
+    const textParts: string[] = []
+    const toolCalls: { id: string; name: string; arguments: string }[] = []
+    for (const b of blocks) {
+      if (b.type === 'text' && b.text) textParts.push(String(b.text))
+      if (b.type === 'tool_use') {
+        toolCalls.push({
+          id: String(b.id || `tc_${toolCalls.length}`),
+          name: String(b.name || ''),
+          arguments: JSON.stringify(b.input ?? {}),
+        })
+      }
+    }
+    return { content: textParts.join('\n'), toolCalls }
+  }
+
+  private async chatGeminiWithTools(
+    messages: Record<string, unknown>[],
+    tools: Record<string, unknown>[],
+  ): Promise<{
+    content: string
+    toolCalls: { id: string; name: string; arguments: string }[]
+  }> {
+    const baseUrl = (this.config.endpoint || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '')
+    const model = this.config.model || this.defaultModel
+
+    const systemParts: string[] = []
+    const contents: Record<string, unknown>[] = []
+    const toolIdToName = new Map<string, string>()
+
+    for (const m of messages) {
+      const role = String(m.role || '')
+      if (role === 'system') {
+        if (m.content) systemParts.push(String(m.content))
+        continue
+      }
+      if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        const parts: Record<string, unknown>[] = []
+        if (m.content) parts.push({ text: String(m.content) })
+        for (const tc of m.tool_calls as { id?: string; function?: { name?: string; arguments?: string } }[]) {
+          const name = tc.function?.name || ''
+          if (tc.id && name) toolIdToName.set(tc.id, name)
+          let args: unknown = {}
+          try {
+            args = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {}
+          } catch {
+            args = {}
+          }
+          parts.push({ functionCall: { name, args } })
+        }
+        contents.push({ role: 'model', parts })
+        continue
+      }
+      if (role === 'tool') {
+        const callId = String(m.tool_call_id || '')
+        const fnName = toolIdToName.get(callId) || String(m.name || 'tool')
+        let responseObj: unknown
+        try {
+          responseObj = JSON.parse(String(m.content || '{}'))
+        } catch {
+          responseObj = { result: String(m.content || '') }
+        }
+        const part = {
+          functionResponse: {
+            name: fnName,
+            response: typeof responseObj === 'object' && responseObj !== null ? responseObj : { result: responseObj },
+          },
+        }
+        const prev = contents[contents.length - 1]
+        if (prev && prev.role === 'user' && Array.isArray(prev.parts)) {
+          ;(prev.parts as unknown[]).push(part)
+        } else {
+          contents.push({ role: 'user', parts: [part] })
+        }
+        continue
+      }
+      contents.push({
+        role: role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: String(m.content || '') }],
+      })
+    }
+
+    const functionDeclarations = tools.map((t) => {
+      const fn = (t && typeof t === 'object' && t.function && typeof t.function === 'object'
+        ? t.function
+        : t) as { name?: string; description?: string; parameters?: Record<string, unknown> }
+      const cleanParams: Record<string, unknown> = fn.parameters
+        ? { ...fn.parameters }
+        : { type: 'object', properties: {} }
+      delete cleanParams.additionalProperties
+      return {
+        name: fn.name || '',
+        description: fn.description || '',
+        parameters: cleanParams,
+      }
+    })
+
+    const response = await fetch(
+      `${baseUrl}/v1beta/models/${model}:generateContent?key=${this.config.apiKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(systemParts.length > 0 ? { systemInstruction: { parts: [{ text: systemParts.join('\n\n') }] } } : {}),
+          contents,
+          tools: [{ functionDeclarations }],
+          generationConfig: {
+            temperature: 0.2,
+            maxOutputTokens: 8192,
+            ...this.getGeminiThinkingConfig(model),
+          },
+        }),
+      },
+    )
+    if (!response.ok) {
+      const err = await response.text()
+      throw new Error(`API error ${response.status}: ${err}`)
+    }
+    const data = await response.json()
+    const parts = data.candidates?.[0]?.content?.parts || []
+    const textParts: string[] = []
+    const toolCalls: { id: string; name: string; arguments: string }[] = []
+    for (const p of parts) {
+      if (p.text) textParts.push(String(p.text))
+      if (p.functionCall?.name) {
+        toolCalls.push({
+          id: `gem_${Date.now()}_${toolCalls.length}`,
+          name: String(p.functionCall.name),
+          arguments: JSON.stringify(p.functionCall.args ?? {}),
+        })
+      }
+    }
+    return { content: textParts.join('\n'), toolCalls }
   }
 
   /**
@@ -1088,58 +1376,118 @@ JSON format: [{"name":"...","color":"...","tabIndices":[1,2]}]`
   async classifyNewTabsIntoGroups(
     tabs: { url: string; title: string }[],
     existingGroupNames: string[],
+    policies?: string,
   ): Promise<{ index: number; group: string; newGroupName?: string; newGroupColor?: string }[]> {
     if (tabs.length === 0) return []
 
+    const isZh = isZhLanguage()
+    const policyText = policies || DEFAULT_POLICIES
     const tabDescriptions = tabs
       .map((t, i) => this.formatTabForPrompt(t, i + 1))
       .join('\n')
 
-    const prompt = `I have these existing tab groups: ${existingGroupNames.map((n) => `"${n}"`).join(', ')}.
+    const existingList = existingGroupNames.map((n) => `"${n}"`).join(', ')
+    const prompt = isZh
+      ? `请根据用户策略，将以下新标签归入最合适的已有分组；若都不合适，则使用 "NEW" 并给出新组名和颜色。
 
-New tabs to classify:
+## 策略
+${policyText}
+
+## 已有分组
+${existingList}
+
+## 待归组新标签
 ${tabDescriptions}
 
-For each tab, decide which existing group it belongs to. If none fit, use "NEW" and suggest a name and color.
-Colors: grey,blue,red,yellow,green,pink,purple,cyan
+## 要求
+- 优先归入语义匹配的已有分组，group 必须严格使用上面【已有分组】中的原名
+- 仅当所有已有分组都不合适时，才将 group 设为 "NEW" 并提供 2-4 字中文 newGroupName 与 newGroupColor
+- 必须调用 submit_new_tab_classifications 提交所有标签的归组结果`
+      : `Assign each new tab below to the best-fitting existing group based on user policies, or use "NEW" with a newGroupName and newGroupColor if none fit.
 
-JSON format: [{"index":1,"group":"existing group name"}] or [{"index":2,"group":"NEW","newGroupName":"...","newGroupColor":"blue"}]
-Only output the JSON array.`
+## Policies
+${policyText}
 
-    const response = await this.chat(prompt, true)
+## Existing Groups
+${existingList}
 
-    try {
-      const cleaned = response.trim()
-      const jsonMatch = cleaned.match(/\[[\s\S]*\]/)
-      if (!jsonMatch) return this.fallbackAllToNew(tabs)
+## New Tabs to Classify
+${tabDescriptions}
 
-      let jsonStr = jsonMatch[0].replace(/,\s*([}\]])/g, '$1')
-      const parsed = JSON.parse(jsonStr) as {
-        index: number
-        group: string
-        newGroupName?: string
-        newGroupColor?: string
-      }[]
+## Requirements
+- Prefer matching existing groups using their exact name from Existing Groups above.
+- Only set group to "NEW" with a concise English newGroupName and newGroupColor when no existing group fits.
+- You must call submit_new_tab_classifications with assignments for all tabs.`
 
-      const validGroupNames = new Set(existingGroupNames)
-      return parsed
-        .filter((item) => item.index >= 1 && item.index <= tabs.length)
-        .map((item) => ({
-          index: item.index - 1,
-          group: item.group === 'NEW' ? 'NEW' : (validGroupNames.has(item.group) ? item.group : 'NEW'),
-          newGroupName: item.newGroupName?.slice(0, MAX_GROUP_NAME_LENGTH),
-          newGroupColor: VALID_COLORS.includes(item.newGroupColor as ChromeTabGroupColor)
-            ? item.newGroupColor
-            : undefined,
-        }))
-    } catch {
-      console.error('[TabSweep] Failed to parse classify-new-tabs response:', response)
-      return this.fallbackAllToNew(tabs)
+    const systemPrompt = getClassifyNewTabsSystemPrompt(isZh)
+    const tool = getClassifyNewTabsTool(isZh)
+    const res = await this.chatForTool(prompt, systemPrompt, tool)
+
+    type RawAssignment = {
+      index: number
+      group: string
+      newGroupName?: string
+      newGroupColor?: string
     }
+
+    let parsed: RawAssignment[] = []
+    if (res.args && typeof res.args === 'object') {
+      const rawAssignments = (res.args as { assignments?: unknown[] }).assignments
+      if (Array.isArray(rawAssignments)) {
+        parsed = rawAssignments as RawAssignment[]
+      }
+    } else if (res.content) {
+      try {
+        const cleaned = res.content.trim()
+        const fenceMatch = cleaned.match(/```(?:json)?\s*\n?([\s\S]*?)\n?\s*```/)
+        const jsonText = fenceMatch ? fenceMatch[1].trim() : cleaned
+        const obj = JSON.parse(jsonText)
+        if (Array.isArray(obj)) {
+          parsed = obj
+        } else if (obj && Array.isArray(obj.assignments)) {
+          parsed = obj.assignments
+        }
+      } catch {
+        console.error('[TabSweep] Failed to parse classify-new-tabs response:', res.content)
+      }
+    }
+
+    if (parsed.length === 0) {
+      return this.fallbackAllToNew(tabs, isZh)
+    }
+
+    const validGroupNames = new Set(existingGroupNames)
+    const seen = new Set<number>()
+    const results: { index: number; group: string; newGroupName?: string; newGroupColor?: string }[] = []
+
+    for (const item of parsed) {
+      const idx = Number(item.index)
+      if (!Number.isInteger(idx) || idx < 1 || idx > tabs.length || seen.has(idx)) continue
+      seen.add(idx)
+      const isExisting = item.group !== 'NEW' && validGroupNames.has(item.group)
+      results.push({
+        index: idx - 1,
+        group: isExisting ? item.group : 'NEW',
+        newGroupName: item.newGroupName?.slice(0, MAX_GROUP_NAME_LENGTH) || (isZh ? '其他' : 'Other'),
+        newGroupColor: VALID_COLORS.includes(item.newGroupColor as ChromeTabGroupColor)
+          ? item.newGroupColor
+          : 'grey',
+      })
+    }
+
+    return results.length > 0 ? results : this.fallbackAllToNew(tabs, isZh)
   }
 
-  private fallbackAllToNew(tabs: { url: string; title: string }[]): { index: number; group: string }[] {
-    return tabs.map((_, i) => ({ index: i, group: 'NEW', newGroupName: 'Uncategorized', newGroupColor: 'grey' }))
+  private fallbackAllToNew(
+    tabs: { url: string; title: string }[],
+    isZh = isZhLanguage(),
+  ): { index: number; group: string; newGroupName: string; newGroupColor: string }[] {
+    return tabs.map((_, i) => ({
+      index: i,
+      group: 'NEW',
+      newGroupName: isZh ? '其他' : 'Other',
+      newGroupColor: 'grey',
+    }))
   }
 
   /**
@@ -1207,6 +1555,7 @@ Only output the JSON array.`
       body: JSON.stringify({
         model: this.config.model || this.defaultModel,
         max_tokens: 8192,
+        thinking: { type: 'disabled' },
         system: SYSTEM_PROMPT,
         messages,
       }),
@@ -1225,7 +1574,6 @@ Only output the JSON array.`
   private async chatGemini(userMessage: string, jsonMode?: boolean): Promise<string> {
     const baseUrl = (this.config.endpoint || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '')
     const model = this.config.model || this.defaultModel
-    const isThinkingModel = model.toLowerCase().includes('thinking')
     const response = await fetch(
       `${baseUrl}/v1beta/models/${model}:generateContent?key=${this.config.apiKey}`,
       {
@@ -1244,7 +1592,7 @@ Only output the JSON array.`
             temperature: 0,
             maxOutputTokens: 8192,
             ...(jsonMode && { responseMimeType: 'application/json' }),
-            ...(isThinkingModel && { thinkingConfig: { thinkingBudget: 0 } }),
+            ...this.getGeminiThinkingConfig(model),
           },
         }),
       },
@@ -1282,39 +1630,78 @@ Only output the JSON array.`
   }
 
   /**
-   * Disable thinking/reasoning across providers to maximize response speed for quick tab operations.
+   * Build Gemini generationConfig thinkingConfig per official Google Gemini API docs:
+   * - Gemini 3.x+ models use qualitative `thinkingLevel: 'LOW'`
+   * - Gemini 2.5 / thinking models use `thinkingBudget: 0`
+   */
+  private getGeminiThinkingConfig(model: string): Record<string, unknown> {
+    const m = model.toLowerCase()
+    if (/gemini-[34]/.test(m)) {
+      return { thinkingConfig: { thinkingLevel: 'LOW' } }
+    }
+    if (m.includes('2.5') || m.includes('thinking')) {
+      return { thinkingConfig: { thinkingBudget: 0 } }
+    }
+    return {}
+  }
+
+  /**
+   * Disable or minimize thinking/reasoning across providers according to each vendor's official API docs
+   * to maximize response speed for quick tab operations while preventing HTTP 400 validation errors.
    */
   private get extraBody(): Record<string, unknown> {
     const { provider } = this.config
+    const model = (this.config.model || this.defaultModel || '').toLowerCase()
     switch (provider) {
       case 'deepseek':
-        // Explicitly disable thinking for DeepSeek official API
+        // Official DeepSeek API: explicit non-thinking mode for deepseek-flash / deepseek-chat
         return {
           thinking: { type: 'disabled' },
         }
       case 'qwen':
-        // Disable thinking for DashScope and local Qwen models
+        // Official DashScope compatible-mode parameter
         return {
           enable_thinking: false,
-          chat_template_kwargs: { enable_thinking: false },
         }
       case 'kimi':
-        // Kimi 官方接口不接受 thinking 字段，返回空对象防止 400 (Unrecognized argument)
+        // Official Moonshot docs:
+        // - kimi-k2.* supports thinking: { type: 'disabled' }
+        // - kimi-k3* cannot disable thinking (400 if disabled), use reasoning_effort: 'low'
+        // - legacy moonshot-v1-* does not accept thinking fields
+        if (model.startsWith('kimi-k3')) {
+          return { reasoning_effort: 'low' }
+        }
+        if (model.startsWith('kimi-k2')) {
+          return { thinking: { type: 'disabled' } }
+        }
         return {}
       case 'zhipu':
-        // 智谱 API 白名单拦截未知字段，返回空对象防止 400 (错误码 1214)
+        // Official Zhipu/Z.ai docs:
+        // - glm-5.3* / glm-5.4* force thinking (400 if disabled), use reasoning_effort: 'low'
+        // - glm-4.5* / glm-4.7* support thinking: { type: 'disabled' }
+        if (/^glm-5\.[34]/.test(model)) {
+          return { thinking: { type: 'enabled' }, reasoning_effort: 'low' }
+        }
+        if (/^glm-4\.[5-9]/.test(model)) {
+          return { thinking: { type: 'disabled' } }
+        }
         return {}
       case 'minimax':
-        return {}
+        // Official MiniMax docs: M3/M4 models cannot disable thinking (default is 'max'), use 'low' for speed
+        return {
+          reasoning_effort: 'low',
+        }
       case 'openai':
+        // Official OpenAI docs: gpt-6-luna supports reasoning_effort: 'none' to disable thinking
+        if (model.includes('luna')) {
+          return { reasoning_effort: 'none' }
+        }
         return {}
+      case 'opencode':
       case 'custom':
       default:
-        // Local vLLM/Ollama Qwen/DeepSeek and gateway proxies
-        return {
-          enable_thinking: false,
-          chat_template_kwargs: { enable_thinking: false },
-        }
+        // Avoid injecting non-standard parameters that strict OpenAI-compatible gateways reject with 400
+        return {}
     }
   }
 
@@ -1364,6 +1751,7 @@ Only output the JSON array.`
       body: JSON.stringify({
         model: this.config.model || this.defaultModel,
         max_tokens: 8192,
+        thinking: { type: 'disabled' },
         system,
         messages: [{ role: 'user', content: userMessage }],
       }),
@@ -1379,7 +1767,6 @@ Only output the JSON array.`
   private async chatGeminiWithSystem(userMessage: string, system: string, jsonMode?: boolean): Promise<string> {
     const baseUrl = (this.config.endpoint || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '')
     const model = this.config.model || this.defaultModel
-    const isThinkingModel = model.toLowerCase().includes('thinking')
     const response = await fetch(
       `${baseUrl}/v1beta/models/${model}:generateContent?key=${this.config.apiKey}`,
       {
@@ -1392,7 +1779,7 @@ Only output the JSON array.`
             temperature: 0,
             maxOutputTokens: 8192,
             ...(jsonMode && { responseMimeType: 'application/json' }),
-            ...(isThinkingModel && { thinkingConfig: { thinkingBudget: 0 } }),
+            ...this.getGeminiThinkingConfig(model),
           },
         }),
       },

@@ -172,8 +172,16 @@
     "description": "Button to open Chrome shortcut settings"
   },
   "closeGroup": {
-    "message": "关闭分组",
+    "message": "关闭整组标签",
     "description": "Button to close all tabs in a group"
+  },
+  "confirmCloseGroup": {
+    "message": "确认关闭?",
+    "description": "Inline confirmation label before closing all tabs in a group"
+  },
+  "focusGroup": {
+    "message": "专注此组：在标签栏中仅展开此分组，折叠其余分组",
+    "description": "Tooltip for button that expands only this group in the tab bar and collapses others"
   },
   "expandAll": {
     "message": "展开全部",
@@ -266,6 +274,26 @@
   "closeNotice": {
     "message": "关闭提示",
     "description": "Dismiss status banner button"
+  },
+  "lastClosedHint": {
+    "message": "上次关闭了 $1 个标签",
+    "description": "Persistent bottom bar hint for undoable closed tabs"
+  },
+  "btnUndoClose": {
+    "message": "撤销恢复",
+    "description": "Button to restore last closed tabs"
+  },
+  "btnUndoShort": {
+    "message": "撤销",
+    "description": "Short undo button in review modal"
+  },
+  "restoringTabs": {
+    "message": "恢复中…",
+    "description": "Loading state while restoring closed tabs"
+  },
+  "restoredTabsTip": {
+    "message": "已恢复 $1 个标签",
+    "description": "Status message after restoring closed tabs"
   },
   "aiReviewTitle": {
     "message": "AI 整理审核",
@@ -592,9 +620,37 @@
     "message": "Gemini",
     "description": "Provider Gemini"
   },
+  "provider_opencode": {
+    "message": "OpenCode (Zen)",
+    "description": "Provider OpenCode Zen"
+  },
   "provider_custom": {
     "message": "自定义 (本地模型 / 兼容接口)",
     "description": "Provider Custom"
+  },
+  "setupBannerTitle": {
+    "message": "开始使用 TabSweep AI",
+    "description": "Onboarding banner title when API is not configured"
+  },
+  "setupBannerDesc": {
+    "message": "配置大模型 API Key（支持 DeepSeek、千问、OpenCode、OpenAI 或本地 Ollama），即可解锁 AI 整理与对话。",
+    "description": "Onboarding banner description"
+  },
+  "setupBannerBtn": {
+    "message": "配置 API Key →",
+    "description": "Onboarding banner CTA button"
+  },
+  "setupBannerPrivacy": {
+    "message": "密钥仅保存在本地浏览器，不经过任何中转服务器",
+    "description": "Onboarding privacy note"
+  },
+  "setupNeedApiTip": {
+    "message": "请先配置大模型 API Key（或选择自定义本地模型），保存后即可使用 AI 功能",
+    "description": "Notice shown in Settings when redirected from unconfigured AI click"
+  },
+  "setupDoneTip": {
+    "message": "API 已配置，点击【AI 整理】试试吧",
+    "description": "Status message after configuring API for the first time"
   },
   "endpointLocked": {
     "message": "官方接口已锁定",

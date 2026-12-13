@@ -27,6 +27,7 @@ export interface GroupDefinition {
 export interface GroupedTabs {
   category: GroupCategory
   tabs: TabInfo[]
+  groupId?: number
   groupName?: string
   groupColor?: ChromeTabGroupColor
 }
@@ -46,6 +47,7 @@ export type AIProvider =
   | 'openai'
   | 'claude'
   | 'gemini'
+  | 'opencode'
   | 'custom'
 
 export interface AIConfig {
@@ -129,6 +131,20 @@ export interface WindowGroupsInfo {
   titlesHidden: boolean
 }
 
+export interface ClosedTabSnapshot {
+  url: string
+  title: string
+  pinned: boolean
+  windowId: number
+  groupName?: string
+  groupColor?: ChromeTabGroupColor
+}
+
+export interface LastClosedBatch {
+  timestamp: number
+  tabs: ClosedTabSnapshot[]
+}
+
 export type MessageAction =
   | 'GROUP_TABS'
   | 'UNGROUP_ALL'
@@ -136,6 +152,7 @@ export type MessageAction =
   | 'CLASSIFY_NEW_TABS'
   | 'EXPAND_ALL_GROUPS'
   | 'COLLAPSE_ALL_GROUPS'
+  | 'FOCUS_GROUP'
   | 'TOGGLE_GROUP_TITLES'
   | 'GET_GROUPS_PREVIEW'
   | 'REFRESH_GROUPS_PREVIEW'
@@ -147,6 +164,9 @@ export type MessageAction =
   | 'AI_CLEANUP_PLAN'
   | 'AI_CLEANUP_EXECUTE'
   | 'AI_CHAT'
+  | 'GET_LAST_CLOSED'
+  | 'UNDO_LAST_CLOSE'
+  | 'CLEAR_LAST_CLOSED'
 
 export interface ExtensionMessage {
   action: MessageAction

@@ -3,9 +3,9 @@ import {
   ungroupAllTabs,
   closeGroupTabs,
   classifyNewTabs,
-  autoGroupNewTab,
   expandAllGroups,
   collapseAllGroups,
+  focusTabGroup,
   toggleGroupTitles,
   areGroupTitlesHidden,
   getGroupsPreview,
@@ -19,6 +19,7 @@ import {
 } from './tab-manager'
 import { buildCleanupPlan, executeCleanupPlan } from './cleanup'
 import { runChatAgent } from './agent'
+import { getLastClosedBatch, undoLastClose, clearLastClosedBatch } from './undo'
 import { STORAGE_KEYS, DEFAULT_SETTINGS } from '../shared/constants'
 import type {
   ExtensionMessage,
@@ -29,9 +30,11 @@ import type {
 } from '../shared/types'
 
 console.log('[TabSweep] Service worker started')
+chrome.action.setBadgeText({ text: '' }).catch(() => {})
 
 chrome.runtime.onInstalled.addListener(() => {
   console.log('[TabSweep] Extension installed')
+  chrome.action.setBadgeText({ text: '' }).catch(() => {})
 })
 
 // --- Tab cache updates ---
@@ -43,9 +46,6 @@ chrome.tabs.onCreated.addListener((tab) => {
 chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
   if (changeInfo.status === 'complete' && tab.url && tab.title) {
     cacheUpdateTab(tab)
-    autoGroupNewTab(tab).catch((err) =>
-      console.error('[TabSweep] autoGroupNewTab failed:', err),
-    )
   } else if (changeInfo.url) {
     cacheUpdateTab(tab)
   }
@@ -121,6 +121,12 @@ async function handleMessage(message: ExtensionMessage): Promise<unknown> {
     case 'COLLAPSE_ALL_GROUPS': {
       const windowId = await resolveWindowId(message.payload)
       await collapseAllGroups(windowId)
+      return { ok: true }
+    }
+
+    case 'FOCUS_GROUP': {
+      const payload = (message.payload || {}) as { tabIds?: number[]; groupId?: number }
+      await focusTabGroup(payload.tabIds || [], payload.groupId)
       return { ok: true }
     }
 
@@ -262,6 +268,25 @@ async function handleMessage(message: ExtensionMessage): Promise<unknown> {
       } catch (err) {
         return { ok: false, error: (err as Error).message }
       }
+    }
+
+    case 'GET_LAST_CLOSED': {
+      return await getLastClosedBatch()
+    }
+
+    case 'UNDO_LAST_CLOSE': {
+      try {
+        const res = await undoLastClose()
+        invalidatePreviewCache()
+        return { ok: true, restored: res.restored }
+      } catch (err) {
+        return { ok: false, error: (err as Error).message }
+      }
+    }
+
+    case 'CLEAR_LAST_CLOSED': {
+      await clearLastClosedBatch()
+      return { ok: true }
     }
 
     default:

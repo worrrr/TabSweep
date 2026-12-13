@@ -1,5 +1,6 @@
 import { AIClient } from '../shared/ai-client'
 import { DEFAULT_POLICIES, DEFAULT_SETTINGS, STORAGE_KEYS } from '../shared/constants'
+import { saveClosedTabsSnapshot } from './undo'
 import type {
   CleanupExecutePayload,
   CleanupPlan,
@@ -193,11 +194,12 @@ export async function executeCleanupPlan(payload: CleanupExecutePayload): Promis
         }
       }),
     )
-    const safeIds = tabs
+    const safeTabs = tabs
       .filter((t): t is chrome.tabs.Tab => !!t && t.id !== undefined)
       .filter((t) => !t.active)
-      .map((t) => t.id!)
+    const safeIds = safeTabs.map((t) => t.id!)
     if (safeIds.length > 0) {
+      await saveClosedTabsSnapshot(safeTabs)
       await chrome.tabs.remove(safeIds)
       closed = safeIds.length
     }
@@ -223,12 +225,26 @@ export async function executeCleanupPlan(payload: CleanupExecutePayload): Promis
     }
     if (live.length === 0) continue
     const color = colors.includes(g.color) ? g.color : 'grey'
+    const targetName = g.name.trim().slice(0, 40)
     try {
-      const groupId = await chrome.tabs.group({
-        tabIds: live as [number, ...number[]],
-        ...(targetWinId ? { createProperties: { windowId: targetWinId } } : {}),
-      })
-      await chrome.tabGroups.update(groupId, { title: g.name.slice(0, 40), color })
+      const existingGroups = targetWinId
+        ? await chrome.tabGroups.query({ windowId: targetWinId })
+        : []
+      const existing = existingGroups.find(
+        (eg) => (eg.title || '').trim().toLowerCase() === targetName.toLowerCase(),
+      )
+      if (existing) {
+        await chrome.tabs.group({
+          tabIds: live as [number, ...number[]],
+          groupId: existing.id,
+        })
+      } else {
+        const groupId = await chrome.tabs.group({
+          tabIds: live as [number, ...number[]],
+          ...(targetWinId ? { createProperties: { windowId: targetWinId } } : {}),
+        })
+        await chrome.tabGroups.update(groupId, { title: targetName, color })
+      }
       groupCount += 1
     } catch (err) {
       console.error('[TabSweep] group failed', g.name, err)

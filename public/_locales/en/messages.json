@@ -172,8 +172,16 @@
     "description": "Button to open Chrome shortcut settings"
   },
   "closeGroup": {
-    "message": "Close Group",
+    "message": "Close all tabs in group",
     "description": "Button to close all tabs in a group"
+  },
+  "confirmCloseGroup": {
+    "message": "Confirm?",
+    "description": "Inline confirmation label before closing all tabs in a group"
+  },
+  "focusGroup": {
+    "message": "Focus group: expand only this group in tab bar and collapse others",
+    "description": "Tooltip for button that expands only this group in the tab bar and collapses others"
   },
   "expandAll": {
     "message": "Expand All",
@@ -266,6 +274,26 @@
   "closeNotice": {
     "message": "Dismiss",
     "description": "Dismiss status banner button"
+  },
+  "lastClosedHint": {
+    "message": "Last closed $1 tabs",
+    "description": "Persistent bottom bar hint for undoable closed tabs"
+  },
+  "btnUndoClose": {
+    "message": "Undo",
+    "description": "Button to restore last closed tabs"
+  },
+  "btnUndoShort": {
+    "message": "Undo",
+    "description": "Short undo button in review modal"
+  },
+  "restoringTabs": {
+    "message": "Restoring...",
+    "description": "Loading state while restoring closed tabs"
+  },
+  "restoredTabsTip": {
+    "message": "Restored $1 tabs",
+    "description": "Status message after restoring closed tabs"
   },
   "aiReviewTitle": {
     "message": "AI Cleanup Review",
@@ -592,9 +620,37 @@
     "message": "Gemini",
     "description": "Provider Gemini"
   },
+  "provider_opencode": {
+    "message": "OpenCode (Zen)",
+    "description": "Provider OpenCode Zen"
+  },
   "provider_custom": {
     "message": "Custom (Local / Compatible)",
     "description": "Provider Custom"
+  },
+  "setupBannerTitle": {
+    "message": "Get Started with TabSweep AI",
+    "description": "Onboarding banner title when API is not configured"
+  },
+  "setupBannerDesc": {
+    "message": "Add an LLM API key (DeepSeek, Qwen, OpenCode, OpenAI, or local Ollama) to unlock AI sweep & chat.",
+    "description": "Onboarding banner description"
+  },
+  "setupBannerBtn": {
+    "message": "Configure API Key →",
+    "description": "Onboarding banner CTA button"
+  },
+  "setupBannerPrivacy": {
+    "message": "Your key stays in local browser storage — no proxy servers.",
+    "description": "Onboarding privacy note"
+  },
+  "setupNeedApiTip": {
+    "message": "Configure an API key (or choose Custom for local models) and save to enable AI features.",
+    "description": "Notice shown in Settings when redirected from unconfigured AI click"
+  },
+  "setupDoneTip": {
+    "message": "API configured! Click [Sweep] to get started.",
+    "description": "Status message after configuring API for the first time"
   },
   "endpointLocked": {
     "message": "Official endpoint locked",

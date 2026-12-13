@@ -2,7 +2,7 @@
 import { ref, onMounted, computed, watch, onUnmounted } from 'vue'
 import { getMessage } from '../shared/i18n'
 import { STORAGE_KEYS, DEFAULT_SETTINGS } from '../shared/constants'
-import type { ExtensionSettings, GroupIndicatorStyle, ThemeMode, WindowGroupsInfo, CleanupPlan } from '../shared/types'
+import type { ExtensionSettings, GroupIndicatorStyle, ThemeMode, WindowGroupsInfo, CleanupPlan, LastClosedBatch } from '../shared/types'
 import GroupList from './components/GroupList.vue'
 import SettingsView from './components/SettingsView.vue'
 import ChatView from './components/ChatView.vue'
@@ -28,6 +28,64 @@ const hasGroupExecuted = ref(false)
 const closedCountTotal = ref(0)
 const groupedCountTotal = ref(0)
 const reviewTip = ref('')
+
+// Persistent Undo Close state
+const lastClosedBatch = ref<LastClosedBatch | null>(null)
+const undoLoading = ref(false)
+
+const lastClosedTooltip = computed(() => {
+  const batch = lastClosedBatch.value
+  if (!batch || batch.tabs.length === 0) return ''
+  const preview = batch.tabs.slice(0, 5).map((t) => `• ${t.title || t.url}`)
+  if (batch.tabs.length > 5) {
+    preview.push(`… (+${batch.tabs.length - 5})`)
+  }
+  return preview.join('\n')
+})
+
+async function loadLastClosed() {
+  try {
+    const res = await chrome.runtime.sendMessage({ action: 'GET_LAST_CLOSED' })
+    lastClosedBatch.value = res && Array.isArray(res.tabs) && res.tabs.length > 0 ? (res as LastClosedBatch) : null
+  } catch {
+    lastClosedBatch.value = null
+  }
+}
+
+async function handleUndoClose() {
+  if (undoLoading.value || !lastClosedBatch.value) return
+  undoLoading.value = true
+  aiError.value = ''
+  try {
+    const res = await chrome.runtime.sendMessage({ action: 'UNDO_LAST_CLOSE' })
+    if (!res?.ok) {
+      aiError.value = res?.error || getMessage('failed')
+      return
+    }
+    lastClosedBatch.value = null
+    if (showCleanupConfirm.value) {
+      showCleanupConfirm.value = false
+      cleanupPlan.value = null
+    }
+    aiStatus.value = getMessage('restoredTabsTip', [String(res.restored ?? 0)])
+    await loadAllPreviews()
+  } catch (err) {
+    aiError.value = (err as Error).message
+  } finally {
+    undoLoading.value = false
+  }
+}
+
+async function handleDismissBottomBar() {
+  if (aiStatus.value || aiError.value) {
+    aiStatus.value = ''
+    aiError.value = ''
+  }
+  if (lastClosedBatch.value) {
+    lastClosedBatch.value = null
+    await chrome.runtime.sendMessage({ action: 'CLEAR_LAST_CLOSED' }).catch(() => {})
+  }
+}
 
 // ─── Theme System ───
 
@@ -62,6 +120,7 @@ watch(themeMode, (mode) => applyTheme(mode))
 onMounted(async () => {
   const data = await chrome.storage.local.get(STORAGE_KEYS.SETTINGS)
   const stored = data[STORAGE_KEYS.SETTINGS] as Partial<ExtensionSettings> | undefined
+  isAiConfigured.value = checkAiConfigured(stored?.ai)
   indicatorStyle.value = 'header'
   if (stored?.theme) {
     themeMode.value = stored.theme
@@ -104,6 +163,7 @@ async function loadAllPreviews() {
       }
       windowTitlesHidden.value = titlesState
     }
+    await loadLastClosed()
   } catch (err) {
     console.error('Failed to load preview:', err)
   } finally {
@@ -117,16 +177,41 @@ function windowLabel(w: WindowGroupsInfo, idx: number): string {
   return label
 }
 
+function isRestrictedTabUrl(url?: string): boolean {
+  if (!url) return true
+  return (
+    url.startsWith('chrome://') ||
+    url.startsWith('chrome-extension://') ||
+    url.startsWith('edge://') ||
+    url.startsWith('about:') ||
+    url.startsWith('devtools://')
+  )
+}
+
 function newTabsCount(w: WindowGroupsInfo): number {
-  const group = w.groups.find((g) => g.groupName === 'New Tabs')
-  return group ? group.tabs.length : 0
+  if (!w.hasGroups) return 0
+  let count = 0
+  for (const g of w.groups) {
+    const isUngroupedBucket = g.groupId === undefined && !g.groupName
+    const isLegacyNewTabs = g.groupName === 'New Tabs'
+    if (isUngroupedBucket || isLegacyNewTabs) {
+      count += g.tabs.filter((t) => !t.pinned && !isRestrictedTabUrl(t.url)).length
+    }
+  }
+  return count
 }
 
 async function handleClassifyNew(windowId: number) {
   classifyingWindowId.value = windowId
+  aiError.value = ''
   try {
-    await chrome.runtime.sendMessage({ action: 'CLASSIFY_NEW_TABS', payload: { windowId } })
+    const res = await chrome.runtime.sendMessage({ action: 'CLASSIFY_NEW_TABS', payload: { windowId } })
+    if (res?.error) {
+      aiError.value = String(res.error)
+    }
     await loadAllPreviews()
+  } catch (err) {
+    aiError.value = (err as Error).message
   } finally {
     classifyingWindowId.value = null
   }
@@ -148,13 +233,19 @@ async function handleUngroup(windowId: number) {
 }
 
 async function handleSettingsBack() {
+  const wasConfigured = isAiConfigured.value
   currentView.value = 'main'
+  settingsSetupPrompt.value = false
   const data = await chrome.storage.local.get(STORAGE_KEYS.SETTINGS)
   const stored = data[STORAGE_KEYS.SETTINGS] as Partial<ExtensionSettings> | undefined
+  isAiConfigured.value = checkAiConfigured(stored?.ai)
   indicatorStyle.value = 'header'
   if (stored?.theme) {
     themeMode.value = stored.theme
     applyTheme(themeMode.value)
+  }
+  if (!wasConfigured && isAiConfigured.value) {
+    aiStatus.value = getMessage('setupDoneTip')
   }
 }
 
@@ -166,14 +257,12 @@ function isWindowCollapsed(windowId: number): boolean {
   return windowCollapsedState.value[windowId] ?? (indicatorStyle.value === 'header')
 }
 
-async function handleToggleAllGroups(windowId: number) {
+function handleToggleAllGroups(windowId: number) {
   const collapsed = isWindowCollapsed(windowId)
   if (collapsed) {
     expandTriggers.value = { ...expandTriggers.value, [windowId]: (expandTriggers.value[windowId] || 0) + 1 }
-    await chrome.runtime.sendMessage({ action: 'EXPAND_ALL_GROUPS', payload: { windowId } })
   } else {
     collapseTriggers.value = { ...collapseTriggers.value, [windowId]: (collapseTriggers.value[windowId] || 0) + 1 }
-    await chrome.runtime.sendMessage({ action: 'COLLAPSE_ALL_GROUPS', payload: { windowId } })
   }
   windowCollapsedState.value = { ...windowCollapsedState.value, [windowId]: !collapsed }
 }
@@ -206,8 +295,33 @@ async function handleToggleGroupTitles(windowId: number) {
 
 const showFirstTimeIntro = ref(false)
 const chatInitialPrompt = ref('')
+const isAiConfigured = ref(true)
+const settingsSetupPrompt = ref(false)
+
+function checkAiConfigured(ai?: ExtensionSettings['ai']): boolean {
+  if (!ai) return false
+  if (ai.provider === 'custom') return !!(ai.endpoint && ai.endpoint.trim())
+  return !!(ai.apiKey && ai.apiKey.trim())
+}
+
+function openSettingsForSetup() {
+  settingsSetupPrompt.value = true
+  currentView.value = 'settings'
+}
+
+function handleChatClick() {
+  if (!isAiConfigured.value) {
+    openSettingsForSetup()
+    return
+  }
+  currentView.value = 'chat'
+}
 
 async function handleAiCleanupClick() {
+  if (!isAiConfigured.value) {
+    openSettingsForSetup()
+    return
+  }
   const data = await chrome.storage.local.get('hasSeenCleanupIntro')
   if (!data.hasSeenCleanupIntro) {
     showFirstTimeIntro.value = true
@@ -414,7 +528,7 @@ async function confirmCleanupGroupOnly() {
     style="background: var(--bg-primary); color: var(--text-primary);"
   >
     <!-- Sub-views -->
-    <SettingsView v-if="currentView === 'settings'" @back="handleSettingsBack" />
+    <SettingsView v-if="currentView === 'settings'" :setup-prompt="settingsSetupPrompt" @back="handleSettingsBack" />
 
     <ChatView
       v-else-if="currentView === 'chat'"
@@ -445,7 +559,7 @@ async function confirmCleanupGroupOnly() {
         <div class="flex items-center gap-1">
           <!-- Chat Button -->
           <button
-            @click="currentView = 'chat'"
+            @click="handleChatClick"
             class="h-6 px-2 flex items-center gap-1 rounded-full text-[11px] font-medium transition-all hover:bg-[var(--hover)] active:scale-95"
             style="background: var(--bg-secondary); color: var(--text-primary); border: 0.5px solid var(--border);"
             :title="getMessage('titleChat')"
@@ -482,14 +596,19 @@ async function confirmCleanupGroupOnly() {
 
           <!-- Settings -->
           <button
-            class="w-6 h-6 flex items-center justify-center rounded-full hover:bg-[var(--hover)]"
+            class="relative w-6 h-6 flex items-center justify-center rounded-full hover:bg-[var(--hover)]"
             style="color: var(--text-secondary);"
-            @click="currentView = 'settings'"
+            @click="settingsSetupPrompt = !isAiConfigured; currentView = 'settings'"
             :title="getMessage('settings')"
           >
             <svg class="w-3.5 h-3.5" viewBox="0 0 20 20" fill="currentColor">
               <path fill-rule="evenodd" d="M7.84 1.804A1 1 0 018.82 1h2.36a1 1 0 01.98.804l.331 1.652a6.993 6.993 0 011.929 1.115l1.598-.54a1 1 0 011.186.447l1.18 2.044a1 1 0 01-.205 1.251l-1.267 1.113a7.047 7.047 0 010 2.228l1.267 1.113a1 1 0 01.206 1.25l-1.18 2.045a1 1 0 01-1.187.447l-1.598-.54a6.993 6.993 0 01-1.929 1.115l-.33 1.652a1 1 0 01-.98.804H8.82a1 1 0 01-.98-.804l-.331-1.652a6.993 6.993 0 01-1.929-1.115l-1.598.54a1 1 0 01-1.186-.447l-1.18-2.044a1 1 0 01.205-1.251l1.267-1.114a7.05 7.05 0 010-2.227L1.821 7.773a1 1 0 01-.206-1.25l1.18-2.045a1 1 0 011.187-.447l1.598.54A6.993 6.993 0 017.51 3.456l.33-1.652zM10 13a3 3 0 100-6 3 3 0 000 6z" clip-rule="evenodd" />
             </svg>
+            <span
+              v-if="!isAiConfigured"
+              class="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full"
+              style="background: var(--accent);"
+            />
           </button>
         </div>
       </header>
@@ -521,6 +640,44 @@ async function confirmCleanupGroupOnly() {
         class="flex-1 overflow-y-auto px-2.5 py-2 space-y-2 min-h-0 overscroll-contain"
         style="background: var(--bg-primary);"
       >
+        <!-- Onboarding Banner when API is not configured yet -->
+        <div
+          v-if="!isAiConfigured"
+          class="rounded-xl border p-3 shadow-sm space-y-2"
+          style="background: var(--bg-secondary); border-color: color-mix(in srgb, var(--accent) 30%, var(--border));"
+        >
+          <div class="flex items-start gap-2">
+            <div
+              class="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 mt-0.5"
+              style="background: var(--accent-soft); color: var(--accent);"
+            >
+              <svg class="w-3.5 h-3.5" viewBox="0 0 20 20" fill="currentColor">
+                <path fill-rule="evenodd" d="M8 7a5 5 0 113.61 4.804l-1.903 1.903A1 1 0 019 14H8v1a1 1 0 01-1 1H6v1a1 1 0 01-1 1H3a1 1 0 01-1-1v-2a1 1 0 01.293-.707L8.196 8.39A5.002 5.002 0 018 7zm5-3a.75.75 0 000 1.5A1.5 1.5 0 0114.5 7 .75.75 0 0016 7a3 3 0 00-3-3z" clip-rule="evenodd" />
+              </svg>
+            </div>
+            <div class="min-w-0 flex-1">
+              <div class="text-[12px] font-semibold leading-tight" style="color: var(--text-primary);">
+                {{ getMessage('setupBannerTitle') }}
+              </div>
+              <p class="text-[10.5px] leading-relaxed mt-0.5" style="color: var(--text-secondary);">
+                {{ getMessage('setupBannerDesc') }}
+              </p>
+            </div>
+          </div>
+          <div class="flex items-center justify-between gap-2 pt-0.5">
+            <span class="text-[9.5px] truncate" style="color: var(--text-tertiary);">
+              🔒 {{ getMessage('setupBannerPrivacy') }}
+            </span>
+            <button
+              class="px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 transition-opacity hover:opacity-90 active:scale-95"
+              style="background: var(--accent); color: #fff;"
+              @click="openSettingsForSetup"
+            >
+              {{ getMessage('setupBannerBtn') }}
+            </button>
+          </div>
+        </div>
+
         <div
           v-for="(w, idx) in allWindows"
           :key="w.windowId"
@@ -589,30 +746,45 @@ async function confirmCleanupGroupOnly() {
                 <!-- Classify New Tabs -->
                 <button
                   v-if="newTabsCount(w) > 0"
-                  class="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                  class="px-1.5 py-0.5 rounded text-[10px] font-medium transition-all hover:opacity-90 disabled:opacity-40"
                   style="background: var(--hover); color: var(--accent);"
                   :disabled="classifyingWindowId === w.windowId"
                   @click="handleClassifyNew(w.windowId)"
                 >
-                  {{ getMessage('classifyNewTabs') }} ({{ newTabsCount(w) }})
+                  <span v-if="classifyingWindowId === w.windowId" class="inline-flex items-center gap-1">
+                    <span class="animate-spin w-2 h-2 border border-current border-t-transparent rounded-full" />
+                    {{ getMessage('classifyingNewTabs') }}
+                  </span>
+                  <span v-else>{{ getMessage('classifyNewTabs') }} ({{ newTabsCount(w) }})</span>
                 </button>
               </div>
 
               <!-- Toolbar Tools (Hide title, collapse all) -->
-              <div v-if="w.hasGroups" class="flex items-center gap-0.5">
+              <div v-if="w.hasGroups" class="flex items-center gap-1">
                 <button
-                  class="w-5 h-5 flex items-center justify-center rounded hover:bg-[var(--hover)]"
-                  :style="{ color: isTitlesHidden(w.windowId) ? 'var(--accent)' : 'var(--text-tertiary)' }"
+                  class="w-6 h-6 flex items-center justify-center rounded-md border transition-colors hover:bg-[var(--hover)]"
+                  :style="isTitlesHidden(w.windowId)
+                    ? { color: 'var(--accent)', background: 'var(--accent-soft)', borderColor: 'color-mix(in srgb, var(--accent) 30%, transparent)' }
+                    : { color: 'var(--text-secondary)', background: 'var(--bg-secondary)', borderColor: 'var(--border)' }"
                   :title="isTitlesHidden(w.windowId) ? getMessage('showGroupTitles') : getMessage('hideGroupTitles')"
                   @click="handleToggleGroupTitles(w.windowId)"
                 >
-                  <svg class="w-3 h-3" viewBox="0 0 16 16" fill="currentColor">
-                    <path d="M2.5 2a.5.5 0 00-.5.5v3.5a.5.5 0 00.146.354l5.5 5.5a.5.5 0 00.708 0l3.5-3.5a.5.5 0 000-.708l-5.5-5.5A.5.5 0 006 2H2.5zm1.5 2a1 1 0 110 2 1 1 0 010-2z" />
+                  <!-- Hidden state: tab-group pill with diagonal slash -->
+                  <svg v-if="isTitlesHidden(w.windowId)" class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none">
+                    <rect x="1.5" y="4" width="13" height="8" rx="3.5" stroke="currentColor" stroke-width="1.35" stroke-opacity="0.7" />
+                    <circle cx="5" cy="8" r="1.4" fill="currentColor" />
+                    <path d="M3 13.5L13 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                  </svg>
+                  <!-- Visible state: tab-group pill with dot + title bar -->
+                  <svg v-else class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none">
+                    <rect x="1.5" y="4" width="13" height="8" rx="3.5" stroke="currentColor" stroke-width="1.35" />
+                    <circle cx="5" cy="8" r="1.4" fill="currentColor" />
+                    <path d="M8 8h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
                   </svg>
                 </button>
                 <button
-                  class="w-5 h-5 flex items-center justify-center rounded hover:bg-[var(--hover)]"
-                  style="color: var(--text-tertiary);"
+                  class="w-6 h-6 flex items-center justify-center rounded-md border transition-colors hover:bg-[var(--hover)]"
+                  style="color: var(--text-secondary); background: var(--bg-secondary); border-color: var(--border);"
                   :title="isWindowCollapsed(w.windowId) ? getMessage('expandAll') : getMessage('collapseAll')"
                   @click="handleToggleAllGroups(w.windowId)"
                 >
@@ -642,15 +814,55 @@ async function confirmCleanupGroupOnly() {
         </div>
       </div>
 
-      <!-- Bottom Status Bar (When aiStatus or aiError exists) -->
+      <!-- Bottom Status Bar (Status, Error, or Persistent Undo Close) -->
       <div
-        v-if="!showCleanupConfirm && (aiStatus || aiError)"
-        class="shrink-0 px-3 py-1.5 text-[11px] border-t flex items-center justify-between"
+        v-if="!showCleanupConfirm && (aiStatus || aiError || (lastClosedBatch && lastClosedBatch.tabs.length > 0))"
+        class="shrink-0 px-3 py-1.5 text-[11px] border-t flex items-center justify-between gap-2"
         style="border-color: var(--border); background: var(--bg-secondary);"
       >
-        <span v-if="aiError" style="color: var(--group-red);">{{ aiError }}</span>
-        <span v-else style="color: var(--text-secondary);">{{ aiStatus }}</span>
-        <button class="text-[10px] text-[var(--text-tertiary)] hover:underline" @click="aiStatus = ''; aiError = ''">{{ getMessage('closeNotice') }}</button>
+        <span
+          v-if="aiError"
+          class="truncate flex-1"
+          style="color: var(--group-red);"
+          :title="aiError"
+        >
+          {{ aiError }}
+        </span>
+        <span
+          v-else-if="aiStatus"
+          class="truncate flex-1"
+          style="color: var(--text-secondary);"
+          :title="lastClosedTooltip || aiStatus"
+        >
+          {{ aiStatus }}
+        </span>
+        <span
+          v-else-if="lastClosedBatch"
+          class="truncate flex-1"
+          style="color: var(--text-secondary);"
+          :title="lastClosedTooltip"
+        >
+          {{ getMessage('lastClosedHint', [String(lastClosedBatch.tabs.length)]) }}
+        </span>
+
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            v-if="lastClosedBatch && lastClosedBatch.tabs.length > 0"
+            class="px-2 py-0.5 rounded text-[10px] font-medium transition-opacity hover:opacity-90 disabled:opacity-40"
+            style="background: var(--accent-soft); color: var(--accent);"
+            :disabled="undoLoading"
+            :title="lastClosedTooltip"
+            @click="handleUndoClose"
+          >
+            {{ undoLoading ? getMessage('restoringTabs') : getMessage('btnUndoClose') }}
+          </button>
+          <button
+            class="text-[10px] text-[var(--text-tertiary)] hover:underline"
+            @click="handleDismissBottomBar"
+          >
+            {{ getMessage('closeNotice') }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -716,9 +928,21 @@ async function confirmCleanupGroupOnly() {
             <span :style="{ color: hasClosedExecuted ? 'var(--text-secondary)' : 'var(--group-red)' }">
               {{ hasClosedExecuted ? getMessage('tabsClosed') : getMessage('pendingClose', [String(cleanupPlan.close.length)]) }}
             </span>
-            <span class="text-[10px]" :style="{ color: hasClosedExecuted ? 'var(--group-green)' : 'var(--text-tertiary)' }">
-              {{ hasClosedExecuted ? getMessage('closedSuccess', [String(closedCountTotal)]) : getMessage('uncheckToKeep') }}
-            </span>
+            <div class="flex items-center gap-1.5">
+              <span class="text-[10px]" :style="{ color: hasClosedExecuted ? 'var(--group-green)' : 'var(--text-tertiary)' }">
+                {{ hasClosedExecuted ? getMessage('closedSuccess', [String(closedCountTotal)]) : getMessage('uncheckToKeep') }}
+              </span>
+              <button
+                v-if="hasClosedExecuted && lastClosedBatch && lastClosedBatch.tabs.length > 0"
+                class="px-1.5 py-0.5 rounded text-[10px] font-medium transition-opacity hover:opacity-90 disabled:opacity-40"
+                style="background: var(--accent-soft); color: var(--accent);"
+                :disabled="undoLoading"
+                :title="lastClosedTooltip"
+                @click="handleUndoClose"
+              >
+                {{ undoLoading ? getMessage('restoringTabs') : getMessage('btnUndoShort') }}
+              </button>
+            </div>
           </div>
 
           <div v-if="!hasClosedExecuted" class="divide-y" style="border-color: var(--border);">

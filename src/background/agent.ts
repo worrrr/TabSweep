@@ -4,6 +4,7 @@ import { isZhLanguage } from '../shared/i18n'
 import type { ChromeTabGroupColor, ExtensionSettings, ToolCallLogItem } from '../shared/types'
 import { buildLLMMessages, naiveSummarize, windowChatHistory, type ChatTurn } from '../shared/chat-window'
 import { summarizeToolResult, fallbackAgentReply } from '../shared/tool-summary'
+import { saveClosedTabsSnapshot } from './undo'
 
 const RESTRICTED_PREFIXES = ['chrome://', 'chrome-extension://', 'edge://', 'about:']
 
@@ -165,6 +166,7 @@ async function execCloseTabs(args: Json): Promise<{ content: string; data: Json 
   const ids = Array.isArray(args.tabIds) ? (args.tabIds as number[]).filter((n) => Number.isInteger(n) && n > 0) : []
   const unique = [...new Set(ids)]
   const closed: number[] = []
+  const closedTabs: chrome.tabs.Tab[] = []
   const skipped: { id: number; reason: string }[] = []
   for (const id of unique) {
     try {
@@ -174,11 +176,15 @@ async function execCloseTabs(args: Json): Promise<{ content: string; data: Json 
         skipped.push({ id, reason: 'active-current' })
         continue
       }
+      closedTabs.push(tab)
       await chrome.tabs.remove(id)
       closed.push(id)
     } catch (err) {
       skipped.push({ id, reason: (err as Error).message || 'not-found' })
     }
+  }
+  if (closedTabs.length > 0) {
+    await saveClosedTabsSnapshot(closedTabs)
   }
   const data = { closed, closedCount: closed.length, skipped, reason: args.reason || '' }
   return { content: JSON.stringify(data), data: data as Json }
@@ -205,13 +211,28 @@ async function execGroupTabs(args: Json): Promise<{ content: string; data: Json 
   if (live.length === 0) {
     return { content: JSON.stringify({ ok: false, error: 'no valid tabIds' }), data: { ok: false, error: 'no valid tabIds' } }
   }
+  const targetName = name.trim()
   try {
-    const groupId = await chrome.tabs.group({
-      tabIds: live as [number, ...number[]],
-      ...(targetWinId ? { createProperties: { windowId: targetWinId } } : {}),
-    })
-    await chrome.tabGroups.update(groupId, { title: name, color })
-    const data = { ok: true, groupId, name, tabIds: live, color }
+    const existingGroups = targetWinId
+      ? await chrome.tabGroups.query({ windowId: targetWinId })
+      : []
+    const existing = existingGroups.find(
+      (eg) => (eg.title || '').trim().toLowerCase() === targetName.toLowerCase(),
+    )
+    let groupId: number
+    if (existing) {
+      groupId = await chrome.tabs.group({
+        tabIds: live as [number, ...number[]],
+        groupId: existing.id,
+      })
+    } else {
+      groupId = await chrome.tabs.group({
+        tabIds: live as [number, ...number[]],
+        ...(targetWinId ? { createProperties: { windowId: targetWinId } } : {}),
+      })
+      await chrome.tabGroups.update(groupId, { title: targetName, color })
+    }
+    const data = { ok: true, groupId, name: targetName, tabIds: live, color: existing?.color || color }
     return { content: JSON.stringify(data), data: data as Json }
   } catch (err) {
     const data = { ok: false, error: (err as Error).message, tabIds: live }

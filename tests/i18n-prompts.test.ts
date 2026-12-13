@@ -4,6 +4,8 @@ import {
   getSubmitCleanupPlanTool,
   getSubmitTabGroupsTool,
   getTabGroupsSystemPrompt,
+  getClassifyNewTabsTool,
+  getClassifyNewTabsSystemPrompt,
 } from '../src/shared/ai-client'
 import { getAgentTools } from '../src/background/agent'
 import { DEFAULT_POLICIES_EN, DEFAULT_POLICIES_ZH } from '../src/shared/constants'
@@ -60,6 +62,18 @@ describe('i18n prompts and schemas', () => {
     expect(ZH_REGEX.test(promptEn)).toBe(false)
 
     const promptZh = getTabGroupsSystemPrompt(true)
+    expect(ZH_REGEX.test(promptZh)).toBe(true)
+  })
+
+  it('ensures English classify new tabs tool schema and prompt contain zero Chinese characters', () => {
+    const toolEn = getClassifyNewTabsTool(false)
+    expect(ZH_REGEX.test(JSON.stringify(toolEn))).toBe(false)
+    const toolZh = getClassifyNewTabsTool(true)
+    expect(ZH_REGEX.test(JSON.stringify(toolZh))).toBe(true)
+
+    const promptEn = getClassifyNewTabsSystemPrompt(false)
+    expect(ZH_REGEX.test(promptEn)).toBe(false)
+    const promptZh = getClassifyNewTabsSystemPrompt(true)
     expect(ZH_REGEX.test(promptZh)).toBe(true)
   })
 

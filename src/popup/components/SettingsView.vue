@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue'
-import { getMessage } from '../../shared/i18n'
+import { getMessage, isZhLanguage } from '../../shared/i18n'
 import { DEFAULT_SETTINGS, STORAGE_KEYS, DEFAULT_POLICIES, PROVIDER_PRESETS, type ProviderPreset } from '../../shared/constants'
 import type { ExtensionSettings } from '../../shared/types'
 import { AIClient } from '../../shared/ai-client'
+
+defineProps<{
+  setupPrompt?: boolean
+}>()
 
 const emit = defineEmits<{
   back: []
@@ -20,6 +24,10 @@ const appVersion = chrome?.runtime?.getManifest?.()?.version || '1.0.0'
 const activePreset = computed<ProviderPreset>(() => {
   return PROVIDER_PRESETS[settings.value.ai.provider] || PROVIDER_PRESETS.custom
 })
+
+const apiKeyPlaceholder = computed(() =>
+  isZhLanguage() ? activePreset.value.apiKeyPlaceholder : activePreset.value.apiKeyPlaceholderEn,
+)
 
 function getProviderDisplayName(preset: ProviderPreset): string {
   const key = `provider_${preset.id}`
@@ -182,6 +190,15 @@ async function testConnection() {
       class="flex-1 overflow-y-auto px-3 py-2.5 space-y-3 min-h-0 overscroll-contain"
       style="background: var(--bg-secondary);"
     >
+      <!-- First-time Setup Hint Banner -->
+      <div
+        v-if="setupPrompt"
+        class="px-3 py-2 rounded-xl border text-[11px] leading-relaxed"
+        style="background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 28%, transparent); color: var(--accent);"
+      >
+        {{ getMessage('setupNeedApiTip') }}
+      </div>
+
       <!-- Section 1: AI Configuration -->
       <div>
         <h2 class="text-[10px] font-semibold uppercase tracking-wider px-1 mb-1" style="color: var(--text-secondary);">
@@ -212,7 +229,7 @@ async function testConnection() {
             <input
               type="password"
               v-model="settings.ai.apiKey"
-              :placeholder="activePreset.apiKeyPlaceholder"
+              :placeholder="apiKeyPlaceholder"
               class="w-full text-xs rounded-lg p-1.5 outline-none border"
               style="background: var(--bg-secondary); color: var(--text-primary); border-color: var(--border);"
             />
