@@ -30,6 +30,8 @@ export interface GroupedTabs {
   groupId?: number
   groupName?: string
   groupColor?: ChromeTabGroupColor
+  /** Live collapsed state of this Chrome tab group in the browser tab bar */
+  collapsed?: boolean
 }
 
 export interface AIGroupResult {

@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { GroupedTabs, GroupIndicatorStyle } from '../../shared/types'
 import { getMessage } from '../../shared/i18n'
 import GroupItem from './GroupItem.vue'
 
-withDefaults(defineProps<{
+const props = withDefaults(defineProps<{
   groups: GroupedTabs[]
   indicatorStyle: GroupIndicatorStyle
   expandTrigger: number
@@ -16,7 +17,23 @@ withDefaults(defineProps<{
 
 const emit = defineEmits<{
   'close-group': []
+  'focus-toggled': []
 }>()
+
+/**
+ * A group is considered "currently focused" when there are at least 2 real Chrome groups
+ * in this window, this group is expanded (collapsed === false), and every other group is collapsed.
+ */
+const focusedGroupId = computed<number | null>(() => {
+  const realGroups = props.groups.filter((g) => g.groupId !== undefined)
+  if (realGroups.length < 2) return null
+  const expanded = realGroups.filter((g) => g.collapsed === false)
+  const collapsed = realGroups.filter((g) => g.collapsed === true)
+  if (expanded.length === 1 && collapsed.length === realGroups.length - 1) {
+    return expanded[0].groupId!
+  }
+  return null
+})
 </script>
 
 <template>
@@ -33,12 +50,14 @@ const emit = defineEmits<{
   <div v-else class="py-1 space-y-0">
     <GroupItem
       v-for="group in groups"
-      :key="group.groupName || group.category"
+      :key="group.groupId !== undefined ? `g-${group.groupId}` : `${group.category}-${group.groupName || 'ungrouped'}`"
       :group="group"
       :mode="indicatorStyle"
       :expand-trigger="expandTrigger"
       :collapse-trigger="collapseTrigger"
+      :is-focused="group.groupId !== undefined && group.groupId === focusedGroupId"
       @close-group="emit('close-group')"
+      @focus-toggled="emit('focus-toggled')"
     />
   </div>
 </template>

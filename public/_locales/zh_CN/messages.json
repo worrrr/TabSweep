@@ -183,6 +183,10 @@
     "message": "专注此组：在标签栏中仅展开此分组，折叠其余分组",
     "description": "Tooltip for button that expands only this group in the tab bar and collapses others"
   },
+  "unfocusGroup": {
+    "message": "退出专注：在标签栏中展开全部分组",
+    "description": "Tooltip for active focus button that expands all groups in the tab bar"
+  },
   "expandAll": {
     "message": "展开全部",
     "description": "Button to expand all groups in a window"

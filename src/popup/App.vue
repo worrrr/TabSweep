@@ -808,6 +808,7 @@ async function confirmCleanupGroupOnly() {
                 :expand-trigger="expandTriggers[w.windowId] || 0"
                 :collapse-trigger="collapseTriggers[w.windowId] || 0"
                 @close-group="loadAllPreviews"
+                @focus-toggled="loadAllPreviews"
               />
             </div>
           </template>

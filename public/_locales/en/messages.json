@@ -183,6 +183,10 @@
     "message": "Focus group: expand only this group in tab bar and collapse others",
     "description": "Tooltip for button that expands only this group in the tab bar and collapses others"
   },
+  "unfocusGroup": {
+    "message": "Exit focus: expand all groups in tab bar",
+    "description": "Tooltip for active focus button that expands all groups in the tab bar"
+  },
   "expandAll": {
     "message": "Expand All",
     "description": "Button to expand all groups in a window"

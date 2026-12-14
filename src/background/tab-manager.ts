@@ -24,6 +24,58 @@ const updatingGroups = new Set<number>()
 // Per-window: whether group titles are hidden in Chrome tab bar
 const titlesHiddenMap = new Map<number, boolean>()
 
+const SESSION_TITLE_STATE_KEY = 'tabsweep_group_title_state'
+let titleStateLoaded = false
+
+/**
+ * Hydrate groupTitleMap and titlesHiddenMap from chrome.storage.session
+ * so hidden group titles can still be restored after MV3 Service Worker sleep/restart.
+ */
+async function ensureTitleStateLoaded(): Promise<void> {
+  if (titleStateLoaded) return
+  titleStateLoaded = true
+  try {
+    const session = chrome?.storage?.session
+    if (!session) return
+    const data = await session.get(SESSION_TITLE_STATE_KEY)
+    const saved = data[SESSION_TITLE_STATE_KEY] as
+      | { titles?: Record<string, string>; hidden?: Record<string, boolean> }
+      | undefined
+    if (saved?.titles) {
+      for (const [k, v] of Object.entries(saved.titles)) {
+        const id = Number(k)
+        if (Number.isInteger(id) && typeof v === 'string' && !groupTitleMap.has(id)) {
+          groupTitleMap.set(id, v)
+        }
+      }
+    }
+    if (saved?.hidden) {
+      for (const [k, v] of Object.entries(saved.hidden)) {
+        const id = Number(k)
+        if (Number.isInteger(id) && typeof v === 'boolean' && !titlesHiddenMap.has(id)) {
+          titlesHiddenMap.set(id, v)
+        }
+      }
+    }
+  } catch {
+    // storage.session unavailable
+  }
+}
+
+async function persistTitleState(): Promise<void> {
+  try {
+    const session = chrome?.storage?.session
+    if (!session) return
+    const titles: Record<string, string> = {}
+    for (const [k, v] of groupTitleMap) titles[String(k)] = v
+    const hidden: Record<string, boolean> = {}
+    for (const [k, v] of titlesHiddenMap) hidden[String(k)] = v
+    await session.set({ [SESSION_TITLE_STATE_KEY]: { titles, hidden } })
+  } catch {
+    // ignore
+  }
+}
+
 async function retryTabOperation<T>(fn: () => Promise<T>): Promise<T> {
   for (let attempt = 0; attempt < TAB_RETRY_ATTEMPTS; attempt++) {
     try {
@@ -84,10 +136,30 @@ function chromeTabToTabInfo(tab: chrome.tabs.Tab): TabInfo | null {
   }
 }
 
+function isUngroupedBucket(g: GroupedTabs): boolean {
+  return g.groupId === undefined && !g.groupName && g.category === 'other'
+}
+
+function firstTabIndex(g: GroupedTabs): number {
+  if (g.tabs.length === 0) return Number.MAX_SAFE_INTEGER
+  return Math.min(...g.tabs.map((t) => t.index))
+}
+
 function sortGroups(groups: GroupedTabs[]): GroupedTabs[] {
+  const hasRealChromeGroups = groups.some((g) => g.groupId !== undefined)
   return groups.sort((a, b) => {
-    if (a.category === 'other') return 1
-    if (b.category === 'other') return -1
+    const aUngrouped = isUngroupedBucket(a)
+    const bUngrouped = isUngroupedBucket(b)
+    if (aUngrouped !== bUngrouped) return aUngrouped ? 1 : -1
+
+    if (hasRealChromeGroups) {
+      // Match the exact left-to-right order of the browser tab bar
+      return firstTabIndex(a) - firstTabIndex(b)
+    }
+
+    const aOther = a.category === 'other'
+    const bOther = b.category === 'other'
+    if (aOther !== bOther) return aOther ? 1 : -1
     return b.tabs.length - a.tabs.length
   })
 }
@@ -237,29 +309,9 @@ function isRestrictedUrl(url: string | undefined): boolean {
   // Rebuild preview cache cleanly from Chrome tab groups
 
 async function rebuildCache(windowId: number): Promise<void> {
-  const previewCache = previewCacheMap.get(windowId)
-  const cacheIsAIGrouped = cacheIsAIGroupedMap.get(windowId) ?? false
-
-  if (cacheIsAIGrouped && previewCache && previewCache.length > 0) {
-    const tabs = await chrome.tabs.query({ windowId })
-    const tabMap = new Map(tabs.filter((t) => t.id !== undefined).map((t) => [t.id!, t]))
-
-    for (const group of previewCache) {
-      group.tabs = group.tabs
-        .map((t) => {
-          const fresh = tabMap.get(t.id)
-          return fresh ? (chromeTabToTabInfo(fresh) ?? t) : null
-        })
-        .filter((t): t is TabInfo => t !== null)
-    }
-    const filtered = previewCache.filter((g) => g.tabs.length > 0)
-    previewCacheMap.set(windowId, filtered)
-    return
-  }
-
   const tabs = await chrome.tabs.query({ windowId })
 
-  // Try to restore from Chrome tab groups (handles service worker restart)
+  // Always prefer live Chrome tab groups as the single source of truth
   const fromChrome = await buildGroupsFromChrome(tabs)
   if (fromChrome) {
     previewCacheMap.set(windowId, sortGroups(fromChrome))
@@ -290,6 +342,7 @@ export function debouncedCacheRebuild(windowId: number): void {
  * Returns null if no tabs are currently grouped in Chrome.
  */
 async function buildGroupsFromChrome(tabs: chrome.tabs.Tab[]): Promise<GroupedTabs[] | null> {
+  await ensureTitleStateLoaded()
   const groupedTabs = tabs.filter((t) => t.groupId !== undefined && t.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE)
   if (groupedTabs.length === 0) return null
 
@@ -325,6 +378,7 @@ async function buildGroupsFromChrome(tabs: chrome.tabs.Tab[]): Promise<GroupedTa
       groupId: gid,
       groupName: chromeGroup.title || groupTitleMap.get(gid) || undefined,
       groupColor: (chromeGroup.color as ChromeTabGroupColor) || 'grey',
+      collapsed: chromeGroup.collapsed,
     })
   }
 
@@ -357,10 +411,21 @@ async function buildGroupsFromChrome(tabs: chrome.tabs.Tab[]): Promise<GroupedTa
  * results across service worker restarts.
  */
 export async function getGroupsPreview(windowId: number, forceRefresh = false): Promise<GroupedTabs[]> {
-  const cached = previewCacheMap.get(windowId)
-  if (cached && !forceRefresh) return cached
-
   const tabs = await chrome.tabs.query({ windowId })
+
+  if (!forceRefresh) {
+    // Always sync live Chrome tab groups so names, counts, and memberships never go stale
+    const fromChrome = await buildGroupsFromChrome(tabs)
+    if (fromChrome) {
+      const sorted = sortGroups(fromChrome)
+      previewCacheMap.set(windowId, sorted)
+      cacheIsAIGroupedMap.set(windowId, fromChrome.some((g) => !!g.groupName))
+      return sorted
+    }
+    const cached = previewCacheMap.get(windowId)
+    if (cached && !(cacheIsAIGroupedMap.get(windowId) ?? false)) return cached
+  }
+
   const settings = await getSettings()
 
   let result: GroupedTabs[]
@@ -657,10 +722,21 @@ export async function collapseAllGroups(windowId: number): Promise<void> {
  * and collapse all other groups in the same window.
  */
 export async function focusTabGroup(tabIds: number[], groupId?: number): Promise<void> {
-  let targetGroupId = groupId
+  let targetGroupId: number | undefined
   let windowId: number | undefined
 
-  if (targetGroupId === undefined || targetGroupId === chrome.tabGroups.TAB_GROUP_ID_NONE) {
+  // Verify passed groupId is still live in Chrome; otherwise resolve from member tabs
+  if (groupId !== undefined && groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+    try {
+      const g = await chrome.tabGroups.get(groupId)
+      targetGroupId = g.id
+      windowId = g.windowId
+    } catch {
+      // Stale groupId; fall back to resolving from tabIds below
+    }
+  }
+
+  if (targetGroupId === undefined) {
     for (const id of tabIds) {
       try {
         const tab = await chrome.tabs.get(id)
@@ -675,17 +751,8 @@ export async function focusTabGroup(tabIds: number[], groupId?: number): Promise
     }
   }
 
-  if (targetGroupId === undefined || targetGroupId === chrome.tabGroups.TAB_GROUP_ID_NONE) {
+  if (targetGroupId === undefined || windowId === undefined) {
     return
-  }
-
-  if (windowId === undefined) {
-    try {
-      const g = await chrome.tabGroups.get(targetGroupId)
-      windowId = g.windowId
-    } catch {
-      return
-    }
   }
 
   // Ensure an active tab belongs to the focused group so Chromium allows collapsing other groups
@@ -722,6 +789,9 @@ export async function focusTabGroup(tabIds: number[], groupId?: number): Promise
     await retryTabOperation(() =>
       chrome.tabGroups.move(targetGroupId!, { index: -1 }),
     )
+    await retryTabOperation(() =>
+      chrome.tabGroups.update(targetGroupId!, { collapsed: false }),
+    )
   } catch (err) {
     console.warn(`[TabSweep] Failed to move focused group ${targetGroupId} to rightmost:`, err)
   }
@@ -737,6 +807,7 @@ export function areGroupTitlesHidden(windowId: number): boolean {
  * Returns the new hidden state.
  */
 export async function toggleGroupTitles(windowId: number): Promise<boolean> {
+  await ensureTitleStateLoaded()
   const isHidden = titlesHiddenMap.get(windowId) ?? false
   const tabs = await chrome.tabs.query({ windowId })
   const groupIds = [
@@ -785,6 +856,7 @@ export async function toggleGroupTitles(windowId: number): Promise<boolean> {
 
   const newState = !isHidden
   titlesHiddenMap.set(windowId, newState)
+  await persistTitleState()
   return newState
 }
 
@@ -807,11 +879,13 @@ export async function ungroupAllTabs(windowId: number): Promise<void> {
  */
 export async function handleTabGroupUpdated(group: chrome.tabGroups.TabGroup): Promise<void> {
   if (updatingGroups.has(group.id)) return
+  await ensureTitleStateLoaded()
 
   const hidden = titlesHiddenMap.get(group.windowId) ?? false
   if (hidden) {
     if (group.title) {
       groupTitleMap.set(group.id, group.title)
+      await persistTitleState()
       updatingGroups.add(group.id)
       try {
         await chrome.tabGroups.update(group.id, { title: '' })
@@ -826,6 +900,7 @@ export async function handleTabGroupUpdated(group: chrome.tabGroups.TabGroup): P
 
   if (group.title) {
     groupTitleMap.set(group.id, group.title)
+    await persistTitleState()
   }
 }
 
@@ -835,4 +910,5 @@ export async function handleTabGroupUpdated(group: chrome.tabGroups.TabGroup): P
 export function handleTabGroupRemoved(groupId: number): void {
   groupTitleMap.delete(groupId)
   updatingGroups.delete(groupId)
+  persistTitleState().catch(() => {})
 }

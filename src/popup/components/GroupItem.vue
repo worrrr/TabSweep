@@ -10,14 +10,17 @@ const props = withDefaults(defineProps<{
   mode: GroupIndicatorStyle
   expandTrigger: number
   collapseTrigger: number
+  isFocused?: boolean
 }>(), {
   mode: 'header',
   expandTrigger: 0,
   collapseTrigger: 0,
+  isFocused: false,
 })
 
 const emit = defineEmits<{
   'close-group': []
+  'focus-toggled': []
 }>()
 
 const collapsed = ref(true)
@@ -36,10 +39,10 @@ onUnmounted(clearConfirmTimer)
 watch(() => props.expandTrigger, () => { collapsed.value = false })
 watch(() => props.collapseTrigger, () => { collapsed.value = true })
 
-const def = GROUP_DEFINITIONS[props.group.category]
+const def = computed(() => GROUP_DEFINITIONS[props.group.category])
 
-const displayColor = computed(() => props.group.groupColor || def?.color || 'grey')
-const displayLabel = computed(() => props.group.groupName || (def ? getMessage(def.labelKey) : getMessage('groupOther')))
+const displayColor = computed(() => props.group.groupColor || def.value?.color || 'grey')
+const displayLabel = computed(() => props.group.groupName || (def.value ? getMessage(def.value.labelKey) : getMessage('groupOther')))
 
 const groupColorVar = computed(() => `var(--group-${displayColor.value})`)
 const canFocusGroup = computed(() => props.group.groupId !== undefined || !!props.group.groupName)
@@ -53,11 +56,20 @@ const tabPreviewText = computed(() => {
 })
 
 async function handleFocusGroup() {
-  const tabIds = props.group.tabs.map((t) => t.id)
-  await chrome.runtime.sendMessage({
-    action: 'FOCUS_GROUP',
-    payload: { tabIds, groupId: props.group.groupId },
-  })
+  if (props.isFocused) {
+    const windowId = props.group.tabs[0]?.windowId
+    await chrome.runtime.sendMessage({
+      action: 'EXPAND_ALL_GROUPS',
+      payload: { windowId },
+    })
+  } else {
+    const tabIds = props.group.tabs.map((t) => t.id)
+    await chrome.runtime.sendMessage({
+      action: 'FOCUS_GROUP',
+      payload: { tabIds, groupId: props.group.groupId },
+    })
+  }
+  emit('focus-toggled')
 }
 
 async function handleCloseGroupClick() {
@@ -104,7 +116,8 @@ async function handleCloseGroupClick() {
           <button
             v-if="canFocusGroup && !confirmingClose"
             class="focus-group-btn p-1 rounded-md shrink-0"
-            :title="getMessage('focusGroup')"
+            :class="{ 'is-focused': isFocused }"
+            :title="isFocused ? getMessage('unfocusGroup') : getMessage('focusGroup')"
             @click.stop="handleFocusGroup"
           >
             <svg class="w-3.5 h-3.5" viewBox="0 0 20 20" fill="none">
@@ -163,7 +176,8 @@ async function handleCloseGroupClick() {
         <button
           v-if="canFocusGroup && !confirmingClose"
           class="focus-group-btn p-1 rounded-md shrink-0"
-          :title="getMessage('focusGroup')"
+          :class="{ 'is-focused': isFocused }"
+          :title="isFocused ? getMessage('unfocusGroup') : getMessage('focusGroup')"
           @click.stop="handleFocusGroup"
         >
           <svg class="w-3.5 h-3.5" viewBox="0 0 20 20" fill="none">
@@ -194,7 +208,7 @@ async function handleCloseGroupClick() {
         </svg>
       </div>
       <div class="pl-4 pr-1 pb-1.5 space-y-0.5">
-        <TabItem v-for="tab in group.tabs" :key="tab.id" :tab="tab" />
+        <TabItem v-for="tab in group.tabs" :key="tab.id" :tab="tab" @tab-closed="emit('close-group')" />
       </div>
     </template>
   </div>
@@ -208,10 +222,16 @@ async function handleCloseGroupClick() {
   transition: color 150ms ease, background-color 150ms ease, border-color 150ms ease;
 }
 
-.focus-group-btn:hover {
+.focus-group-btn:hover,
+.focus-group-btn.is-focused {
   color: var(--accent);
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.focus-group-btn.is-focused:hover {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 .close-group-btn {

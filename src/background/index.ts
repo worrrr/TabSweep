@@ -56,13 +56,27 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   cacheRemoveTab(tabId)
 })
 
-// --- Smart group title: toggle title on collapse/expand ---
+chrome.tabs.onAttached.addListener((_tabId, attachInfo) => {
+  debouncedCacheRebuild(attachInfo.newWindowId)
+})
+
+chrome.tabs.onDetached.addListener((_tabId, detachInfo) => {
+  debouncedCacheRebuild(detachInfo.oldWindowId)
+})
+
+// --- Tab group lifecycle sync ---
+chrome.tabGroups.onCreated.addListener((group) => {
+  debouncedCacheRebuild(group.windowId)
+})
+
 chrome.tabGroups.onUpdated.addListener((group) => {
   handleTabGroupUpdated(group)
+  debouncedCacheRebuild(group.windowId)
 })
 
 chrome.tabGroups.onRemoved.addListener((group) => {
   handleTabGroupRemoved(group.id)
+  debouncedCacheRebuild(group.windowId)
 })
 
 
@@ -243,6 +257,7 @@ async function handleMessage(message: ExtensionMessage): Promise<unknown> {
       const payload = (message.payload || {}) as CleanupExecutePayload
       try {
         const result = await executeCleanupPlan(payload)
+        invalidatePreviewCache()
         return { ok: true, ...result }
       } catch (err) {
         return { ok: false, error: (err as Error).message }
@@ -257,6 +272,7 @@ async function handleMessage(message: ExtensionMessage): Promise<unknown> {
       }
       try {
         const result = await runChatAgent(payload.messages || [], payload.windowId, payload.summary || '')
+        invalidatePreviewCache()
         return {
           ok: true,
           reply: result.reply,
